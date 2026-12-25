@@ -2,8 +2,22 @@ name: Deploy ZEAZ website
 on:
   push:
     branches: [main]
-    paths: ["apps/zeaz-web/**", ".github/workflows/deploy-zeaz-web.yml"]
+    paths: ["apps/zeaz-web/**", ".github/workflows/deploy-zeaz-web.yml", "scripts/verify-container-image-admission.mjs"]
+  pull_request:
+    branches: [main]
+    paths: ["apps/zeaz-web/**", ".github/workflows/deploy-zeaz-web.yml", "scripts/verify-container-image-admission.mjs"]
   workflow_dispatch:
+    inputs:
+      target:
+        description: Operation to perform
+        required: true
+        default: validate
+        type: choice
+        options: [validate, deploy-production]
+      approved_sha:
+        description: Full immutable Main SHA approved for production deployment
+        required: false
+        type: string
 permissions:
   contents: read
 concurrency:
@@ -13,18 +27,49 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22.16.0"
           package-manager-cache: false
-      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
-        with: { version: "11.4.0" }
-      - run: pnpm --dir apps/zeaz-web build
-      - run: pnpm --dir apps/zeaz-web lint
-      - run: pnpm --dir apps/zeaz-web test
-  deploy:
+      # This workspace has no dependencies: run its scripts without implicitly installing the monorepo.
+      - run: npm --prefix apps/zeaz-web run build
+      - run: npm --prefix apps/zeaz-web run lint
+      - run: npm --prefix apps/zeaz-web run test
+  admission:
+    name: Exact-SHA website release admission
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'cvsz/z-platform' && inputs.target == 'deploy-production'
     needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Verify exact Main SHA, signature, and required checks
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          APPROVED_SHA: ${{ inputs.approved_sha || '' }}
+          ADMISSION_MAX_WAIT_SECONDS: "1200"
+          ADMISSION_POLL_INTERVAL_SECONDS: "20"
+        run: node scripts/verify-container-image-admission.mjs
+  deploy:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'cvsz/z-platform' && inputs.target == 'deploy-production'
+    needs: admission
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
     environment: production
     env:
@@ -35,15 +80,24 @@ jobs:
       RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
       NOTIFICATION_EMAIL: ${{ secrets.ZEAZ_WEB_NOTIFICATION_EMAIL }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22.16.0"
           package-manager-cache: false
       - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
         with: { version: "11.4.0" }
+      - name: Revalidate admission before production changes
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          APPROVED_SHA: ${{ inputs.approved_sha || '' }}
+          ADMISSION_MAX_WAIT_SECONDS: "0"
+        run: node scripts/verify-container-image-admission.mjs
       - name: Assemble and validate website
-        run: pnpm --dir apps/zeaz-web build
+        run: npm --prefix apps/zeaz-web run build
       - name: Validate required secrets
         shell: bash
         run: |
@@ -52,6 +106,12 @@ jobs:
             [[ -n "${!name:-}" ]] || { echo "Missing production secret: $name" >&2; exit 1; }
           done
           [[ ${#ADMIN_API_TOKEN} -ge 32 ]] && [[ ${#IP_HASH_SALT} -ge 32 ]]
+      - name: Revalidate admission before remote D1 and deployment effects
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          APPROVED_SHA: ${{ inputs.approved_sha || '' }}
+          ADMISSION_MAX_WAIT_SECONDS: "0"
+        run: node scripts/verify-container-image-admission.mjs
       - name: Create or reuse D1
         id: d1
         shell: bash
