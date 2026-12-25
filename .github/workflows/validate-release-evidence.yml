@@ -20,11 +20,12 @@ permissions:
 jobs:
   validate-evidence-sha:
     name: Validate release evidence is bound to current HEAD SHA
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 1
+          persist-credentials: false
 
       - uses: actions/setup-node@v7
         with:
